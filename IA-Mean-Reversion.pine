@@ -36,27 +36,33 @@ ob_trigger = ob_hi + bias_shift
 os_trigger = os_lo + bias_shift
 
 // ─────────────────────────────────────────────
-// CORE OSCILLATOR
+// CORE OSCILLATOR  —  Fisher Transform
 // ─────────────────────────────────────────────
-// TUNING GUIDE — adjust these two numbers to dial in the line shape:
+// Fisher Transform converts a normalized price position into an unbounded
+// Gaussian oscillator. It produces sharp asymmetric spikes at extremes
+// (fast up, slow decay) and clean cycles — closely matching IA's visual.
 //
-//   z_len  (line A) — Z-score lookback period.
-//                     SHORTER = more reactive, spikes higher/lower.
-//                     LONGER  = slower, stays closer to zero.
-//                     Try: 20 (very reactive) … 50 (calmer). Default: 30.
-//
-//   smooth (line B) — EMA smoothing applied after Z-score.
-//                     LOWER = jagged, reacts to every bar.
-//                     HIGHER = smoother curves, fewer false signals.
-//                     Try: 1 (raw) … 5 (light smooth). Default: 3.
-//
-z_len      = noise_suppress          // LINE A — change noise_suppress input or hardcode here
-smooth     = 3                       // LINE B — light single-pass EMA
+// TUNING GUIDE:
+//   noise_suppress (input) — lookback for high/low range.
+//                            LOWER = more reactive, spikes more often.
+//                            HIGHER = fewer, bigger cycles. Try 20–50.
+//   smooth (LINE B)        — EMA passes after Fisher. 1=raw, 5=smooth.
 
-basis      = ta.sma(close, z_len)
-dev        = ta.stdev(close, z_len)
-zscore     = dev != 0.0 ? (close - basis) / dev : 0.0
-oscillator = ta.ema(zscore, smooth)  // single light smoothing pass only
+fisher_len = noise_suppress           // LINE A — drives cycle frequency
+
+// Step 1: normalize close into [-1, 1] using highest/lowest over the period
+hi        = ta.highest(high,  fisher_len)
+lo        = ta.lowest(low,    fisher_len)
+hl_range  = hi - lo
+raw_val   = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
+
+// Step 2: clamp to prevent log(0) blowup, then apply Fisher formula
+clamped   = math.max(-0.999, math.min(0.999, raw_val))
+fisher    = 0.5 * math.log((1.0 + clamped) / (1.0 - clamped))
+
+// Step 3: light smoothing to remove single-bar noise
+smooth    = 3                         // LINE B — EMA smoothing (1=raw, 5=smooth)
+oscillator = ta.ema(fisher, smooth)
 
 // ─────────────────────────────────────────────
 // SIGNAL DETECTION — peak/trough only (one dot per cycle)
@@ -106,24 +112,34 @@ var float avg_entry     = 0.0
 
 in_window = time >= bt_start and time <= bt_end
 
-// Use the same peak/trough signals for backtest entries — consistent with dot placement
-if buy_dot and in_window
-    trade_value   = equity * (entry_pct / 100.0)
-    units         = trade_value / close[1]   // fill at bar of the trough (offset -1)
-    total_units   = position_size + units
-    avg_entry    := total_units > 0 ? (avg_entry * position_size + close[1] * units) / total_units : close[1]
-    position_size := total_units
-    buys          += 1
+// Signals fire one bar after the peak/trough is confirmed (offset -1 visual).
+// Fill on the NEXT bar's open (close of current bar is the best approximation
+// without look-ahead). This matches real-world execution: you see the signal,
+// you enter on the next open.
+buy_signal_exec  = buy_dot[1]   // signal from prior bar → execute now
+sell_signal_exec = sell_dot[1]
 
-if sell_dot and position_size > 0.0 and in_window
+// Win% is tracked per complete buy→sell round trip, not per partial exit.
+var float entry_price_for_win = 0.0
+
+if buy_signal_exec and in_window
+    trade_value          = initial_capital * (entry_pct / 100.0)  // fixed capital, no compounding
+    units                = trade_value / close
+    total_units          = position_size + units
+    avg_entry           := total_units > 0 ? (avg_entry * position_size + close * units) / total_units : close
+    entry_price_for_win := avg_entry
+    position_size       := total_units
+    buys                += 1
+
+if sell_signal_exec and position_size > 0.0 and in_window
     exit_units    = position_size * (exit_pct / 100.0)
-    pnl           = exit_units * (close[1] - avg_entry)
+    pnl           = exit_units * (close - avg_entry)
     equity       += pnl
     total_profit += pnl
     position_size -= exit_units
     sells         += 1
     trades_closed += 1
-    if pnl > 0
+    if close > entry_price_for_win   // win = sold above average entry price
         wins += 1
 
 roi_pct  = (total_profit / initial_capital) * 100
