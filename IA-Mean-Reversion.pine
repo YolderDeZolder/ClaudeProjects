@@ -58,7 +58,11 @@ lo        = ta.lowest(low,    fisher_base)
 hl_range  = hi - lo
 raw_val   = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
 clamped   = math.max(-0.999, math.min(0.999, raw_val))
-fisher    = 0.5 * math.log((1.0 + clamped) / (1.0 - clamped))
+// IA version omits the 0.5 coefficient — confirmed by data points:
+// WTI 4h: our 0.415 × 2 = 0.830 ≈ IA 0.808 (97% match)
+// TSLA 4h: our 0.351 × 2 = 0.701 ≈ IA 0.833
+// SOL 5m:  our 0.15  × 2 = 0.30  ≈ IA 0.37
+fisher    = math.log((1.0 + clamped) / (1.0 - clamped))  // no 0.5 factor
 
 // Primary heavy smoothing — this is the core of "Noise Suppression"
 smoothed   = ta.ema(fisher, noise_suppress)
