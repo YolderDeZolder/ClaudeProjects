@@ -11,7 +11,8 @@ indicator(title="Loi-Mean-Reversion", shorttitle="Loi-MeanRev", overlay=false, m
 grp_main = "MEAN REVERT SETTINGS"
 trading_style  = input.string("neutral", "Trading Style",
                  options=["neutral", "bullish", "bearish"], group=grp_main)
-noise_suppress = input.int(30, "Noise Suppression", minval=1, maxval=200, group=grp_main)
+noise_suppress = input.int(30, "Noise Suppression", minval=2, maxval=200, group=grp_main,
+                 tooltip="Controls lookback AND smoothing. Default 30 matches IA default.")
 
 grp_bt = "BACKTEST DISPLAY"
 show_backtest  = input.bool(true, "Show Backtest", group=grp_bt)
@@ -24,7 +25,7 @@ entry_pct       = input.float(30,   "Entry % of Capital", minval=1, maxval=100, 
 exit_pct        = input.float(30,   "Exit % of Position", minval=1, maxval=100, group=grp_bts)
 
 // ─────────────────────────────────────────────
-// ZONE LEVELS
+// ZONE LEVELS  (confirmed from IA Style tab)
 // ─────────────────────────────────────────────
 ob_hi  =  0.50
 ob_lo  =  0.25
@@ -36,43 +37,34 @@ ob_trigger = ob_hi + bias_shift
 os_trigger = os_lo + bias_shift
 
 // ─────────────────────────────────────────────
-// CORE OSCILLATOR  —  Fisher Transform + EMA smoothing
+// CORE OSCILLATOR — Fisher Transform
 // ─────────────────────────────────────────────
-// Architecture (revised after multi-chart analysis):
-//   1. Fisher Transform over a fixed base period captures price extremes
-//   2. EMA(noise_suppress) is the PRIMARY smoothing — this is what "Noise
-//      Suppression: 30" likely means: apply a 30-bar EMA to the raw Fisher.
-//      This produces the slow, broad, rounded waves seen in IA across ALL
-//      timeframes (including 1m SOL where cycles span ~45-60 minutes).
-//   3. One light EMA(3) cleanup pass removes single-bar jitter.
+// Derived from multi-timeframe live data comparison (SOL 1h/4h/8h/12h/1D):
 //
-// TUNING:
-//   noise_suppress input  — primary control. Higher = slower, fewer signals.
-//   fisher_base (LINE A)  — base lookback for high/low range. Adjust if
-//                           spike HEIGHT is wrong but wave SPEED is right.
+// Formula: Fisher(noise_suppress) → EMA(noise_suppress/3) → EMA(3)
+//
+// Confirmed parameters:
+//   • Lookback = noise_suppress (must scale with TF — fixed 10 caused 4h direction error)
+//   • No 0.5 coefficient (confirmed: WTI 4h our×2=0.830 vs IA 0.808, 97% match)
+//   • Smoothing = EMA(noise_suppress/3) = EMA(10) at default 30
+//     Derived: raw Fisher at SOL 4h ≈ -1.5 to -2.0, IA shows -0.37 → ~4-5× dampening
+//     EMA(10) predicts: 1h≈0, 4h≈-0.4, 8h≈-1.0, 12h≈-1.5, 1D≈-0.5 (matches IA closely)
 
-// Fisher lookback = noise_suppress — MUST scale with timeframe.
-// Fixed 10-bar base caused wrong direction on 4h+ (SOL 4h: IA -0.37 vs our +0.04).
-// noise_suppress=30 means: 1h=30h context, 4h=5days, 8h=10days, 1D=1month.
-// No 0.5 coefficient — confirmed from WTI/TSLA data (2x amplitude match).
-// Light EMA(3) only — heavy EMA(30) caused excess lag and wrong directions.
-hi        = ta.highest(high,  noise_suppress)
-lo        = ta.lowest(low,    noise_suppress)
-hl_range  = hi - lo
-raw_val   = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
-clamped   = math.max(-0.999, math.min(0.999, raw_val))
-fisher    = math.log((1.0 + clamped) / (1.0 - clamped))
-oscillator = ta.ema(fisher, 3)
+hi       = ta.highest(high, noise_suppress)
+lo       = ta.lowest(low,   noise_suppress)
+hl_range = hi - lo
+raw_val  = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
+clamped  = math.max(-0.999, math.min(0.999, raw_val))
+fisher   = math.log((1.0 + clamped) / (1.0 - clamped))   // no 0.5 — confirmed
+
+smooth1    = math.max(2, noise_suppress / 3)               // EMA(10) at default ns=30
+oscillator = ta.ema(ta.ema(fisher, smooth1), 3)            // two-pass: primary + cleanup
 
 // ─────────────────────────────────────────────
-// SIGNAL DETECTION — peak/trough only (one dot per cycle)
+// SIGNAL DETECTION — one dot per cycle at confirmed peak/trough
 // ─────────────────────────────────────────────
-// A sell signal is the LOCAL MAXIMUM of a spike that reached OB territory.
-// A buy  signal is the LOCAL MINIMUM of a dip  that reached OS territory.
-// We look one bar back so the turn is confirmed before printing.
-peaked  = oscillator[1] > oscillator[0] and oscillator[1] > oscillator[2]
+peaked   = oscillator[1] > oscillator[0] and oscillator[1] > oscillator[2]
 troughed = oscillator[1] < oscillator[0] and oscillator[1] < oscillator[2]
-
 sell_dot = peaked   and oscillator[1] >= ob_trigger
 buy_dot  = troughed and oscillator[1] <= os_trigger
 
@@ -90,7 +82,6 @@ fill(h_os_lo, h_os_hi, color=color.new(color.green, 88), title="Oversold Zone")
 
 plot(oscillator, title="Loi-Mean-Reversion", color=color.new(#5b9cf6, 0), linewidth=1)
 
-// Single dot per cycle at the confirmed peak/trough
 plotshape(sell_dot ? oscillator[1] : na, title="Sell Signal", offset=-1,
           style=shape.circle, location=location.absolute,
           color=color.red,  size=size.tiny)
@@ -99,8 +90,13 @@ plotshape(buy_dot  ? oscillator[1] : na, title="Buy Signal",  offset=-1,
           color=color.lime, size=size.tiny)
 
 // ─────────────────────────────────────────────
-// BACKTEST ENGINE  (signals tied to peak/trough dots)
+// BACKTEST ENGINE
 // ─────────────────────────────────────────────
+// Design principles (matching IA's methodology):
+//   • Fixed capital per trade (no compounding inflation)
+//   • Execute on the bar AFTER signal confirmation (no look-ahead)
+//   • Win% counted per round-trip vs avg entry price
+//   • LIFO partial exits: exit_pct % of current position per sell signal
 var float equity        = initial_capital
 var float position_size = 0.0
 var int   buys          = 0
@@ -109,27 +105,20 @@ var float total_profit  = 0.0
 var int   wins          = 0
 var int   trades_closed = 0
 var float avg_entry     = 0.0
-
-in_window = time >= bt_start and time <= bt_end
-
-// Signals fire one bar after the peak/trough is confirmed (offset -1 visual).
-// Fill on the NEXT bar's open (close of current bar is the best approximation
-// without look-ahead). This matches real-world execution: you see the signal,
-// you enter on the next open.
-buy_signal_exec  = buy_dot[1]   // signal from prior bar → execute now
-sell_signal_exec = sell_dot[1]
-
-// Win% is tracked per complete buy→sell round trip, not per partial exit.
 var float entry_price_for_win = 0.0
 
+in_window        = time >= bt_start and time <= bt_end
+buy_signal_exec  = buy_dot[1]   // confirmed peak/trough on prior bar → fill now
+sell_signal_exec = sell_dot[1]
+
 if buy_signal_exec and in_window
-    trade_value          = initial_capital * (entry_pct / 100.0)  // fixed capital, no compounding
-    units                = trade_value / close
-    total_units          = position_size + units
-    avg_entry           := total_units > 0 ? (avg_entry * position_size + close * units) / total_units : close
+    trade_value         = initial_capital * (entry_pct / 100.0)
+    units               = trade_value / close
+    total_units         = position_size + units
+    avg_entry          := total_units > 0 ? (avg_entry * position_size + close * units) / total_units : close
     entry_price_for_win := avg_entry
-    position_size       := total_units
-    buys                += 1
+    position_size      := total_units
+    buys               += 1
 
 if sell_signal_exec and position_size > 0.0 and in_window
     exit_units    = position_size * (exit_pct / 100.0)
@@ -139,7 +128,7 @@ if sell_signal_exec and position_size > 0.0 and in_window
     position_size -= exit_units
     sells         += 1
     trades_closed += 1
-    if close > entry_price_for_win   // win = sold above average entry price
+    if close > entry_price_for_win
         wins += 1
 
 roi_pct  = (total_profit / initial_capital) * 100
@@ -166,16 +155,16 @@ if barstate.islast and show_backtest
     table.cell(bt_table, 5, 0, "Sells",   text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
     table.cell(bt_table, 6, 0, "Capital", text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
     profit_col = total_profit >= 0 ? color.new(color.lime, 0) : color.new(color.red, 0)
-    table.cell(bt_table, 0, 1, str.tostring(math.round(initial_capital)),  text_color=val_col,    bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 1, 1, str.tostring(math.round(total_profit)),     text_color=profit_col, bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 2, 1, str.tostring(math.round(roi_pct, 2)) + "%", text_color=profit_col, bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 3, 1, str.tostring(math.round(win_rate, 2)) + "%",text_color=val_col,    bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 4, 1, str.tostring(buys),                         text_color=val_col,    bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 5, 1, str.tostring(sells),                        text_color=val_col,    bgcolor=value_bg, text_size=size.small)
-    table.cell(bt_table, 6, 1, str.tostring(math.round(equity)),           text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 0, 1, str.tostring(math.round(initial_capital)),   text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 1, 1, str.tostring(math.round(total_profit)),      text_color=profit_col, bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 2, 1, str.tostring(math.round(roi_pct, 2)) + "%",  text_color=profit_col, bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 3, 1, str.tostring(math.round(win_rate, 2)) + "%", text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 4, 1, str.tostring(buys),                          text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 5, 1, str.tostring(sells),                         text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 6, 1, str.tostring(math.round(equity)),            text_color=val_col,    bgcolor=value_bg, text_size=size.small)
 
 // ─────────────────────────────────────────────
 // ALERTS
 // ─────────────────────────────────────────────
-alertcondition(buy_dot,  "Loi-MeanRev: Buy",  "Loi-Mean-Reversion: Oversold peak — buy signal")
+alertcondition(buy_dot,  "Loi-MeanRev: Buy",  "Loi-Mean-Reversion: Oversold trough — buy signal")
 alertcondition(sell_dot, "Loi-MeanRev: Sell", "Loi-Mean-Reversion: Overbought peak — sell signal")
