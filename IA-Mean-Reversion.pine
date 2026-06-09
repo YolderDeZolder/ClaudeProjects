@@ -38,17 +38,25 @@ os_trigger = os_lo + bias_shift
 // ─────────────────────────────────────────────
 // CORE OSCILLATOR
 // ─────────────────────────────────────────────
-// Z-score base: how many std-devs is price from its mean
-// Fixed 100-bar lookback captures the full cycle; Noise Suppression smooths the output.
-// Triple EMA pass produces the large rounded humps visible in the IA version.
-z_len      = 100
+// TUNING GUIDE — adjust these two numbers to dial in the line shape:
+//
+//   z_len  (line A) — Z-score lookback period.
+//                     SHORTER = more reactive, spikes higher/lower.
+//                     LONGER  = slower, stays closer to zero.
+//                     Try: 20 (very reactive) … 50 (calmer). Default: 30.
+//
+//   smooth (line B) — EMA smoothing applied after Z-score.
+//                     LOWER = jagged, reacts to every bar.
+//                     HIGHER = smoother curves, fewer false signals.
+//                     Try: 1 (raw) … 5 (light smooth). Default: 3.
+//
+z_len      = noise_suppress          // LINE A — change noise_suppress input or hardcode here
+smooth     = 3                       // LINE B — light single-pass EMA
+
 basis      = ta.sma(close, z_len)
 dev        = ta.stdev(close, z_len)
 zscore     = dev != 0.0 ? (close - basis) / dev : 0.0
-// Heavy smoothing: apply EMA(noise_suppress) three times for rounded waves
-s1         = ta.ema(zscore,  noise_suppress)
-s2         = ta.ema(s1,      noise_suppress)
-oscillator = ta.ema(s2,      math.max(3, noise_suppress / 3))
+oscillator = ta.ema(zscore, smooth)  // single light smoothing pass only
 
 // ─────────────────────────────────────────────
 // SIGNAL DETECTION — peak/trough only (one dot per cycle)
@@ -79,10 +87,10 @@ plot(oscillator, title="Loi-Mean-Reversion", color=color.new(#5b9cf6, 0), linewi
 // Single dot per cycle at the confirmed peak/trough
 plotshape(sell_dot ? oscillator[1] : na, title="Sell Signal", offset=-1,
           style=shape.circle, location=location.absolute,
-          color=color.red,  size=size.small)
+          color=color.red,  size=size.tiny)
 plotshape(buy_dot  ? oscillator[1] : na, title="Buy Signal",  offset=-1,
           style=shape.circle, location=location.absolute,
-          color=color.lime, size=size.small)
+          color=color.lime, size=size.tiny)
 
 // ─────────────────────────────────────────────
 // BACKTEST ENGINE  (signals tied to peak/trough dots)
