@@ -6,88 +6,165 @@
 indicator(title="IA-Mean-Reversion [RE]", shorttitle="IA-MeanRev [RE]", overlay=false, max_bars_back=500)
 
 // ─────────────────────────────────────────────
-// INPUTS
+// INPUTS — mirroring the real settings panel
 // ─────────────────────────────────────────────
-grp_rsi = "RSI Settings"
-rsi_len       = input.int(14,  "RSI Length",        minval=2, group=grp_rsi)
-rsi_smooth    = input.int(3,   "RSI Smooth",        minval=1, group=grp_rsi)
+grp_main = "MEAN REVERT SETTINGS"
+trading_style   = input.string("neutral", "Trading Style",
+                  options=["neutral", "bullish", "bearish"], group=grp_main)
+noise_suppress  = input.int(30, "Noise Suppression", minval=1, maxval=200, group=grp_main,
+                  tooltip="Controls smoothing strength. Default 30 matches IA default.")
 
-grp_z = "Z-Score Settings"
-zscore_len    = input.int(50,  "Z-Score Length",    minval=5, group=grp_z)
-zscore_weight = input.float(0.5, "Z-Score Weight",  minval=0.0, maxval=1.0, step=0.05, group=grp_z,
-                 tooltip="0 = pure RSI, 1 = pure Z-Score, 0.5 = equal blend")
+grp_bt = "BACKTEST DISPLAY"
+show_backtest   = input.bool(true, "Show Backtest", group=grp_bt)
+bt_start        = input.time(timestamp("2024-06-26 02:00"), "Start Date", group=grp_bt, confirm=false)
+bt_end          = input.time(timestamp("2029-01-01 01:00"), "End Date",   group=grp_bt, confirm=false)
 
-grp_zones = "Zone Thresholds"
-ob_level      = input.float(0.5,  "Overbought Level",  minval=0.1, maxval=0.99, step=0.05, group=grp_zones)
-os_level      = input.float(-0.5, "Oversold Level",    minval=-0.99, maxval=-0.1, step=0.05, group=grp_zones)
-
-grp_smooth = "Smoothing"
-smooth_len    = input.int(3, "Output Smoothing",    minval=1, maxval=20, group=grp_smooth)
-
-// ─────────────────────────────────────────────
-// RSI COMPONENT  →  normalized to [-1, 1]
-// ─────────────────────────────────────────────
-// Standard RSI runs 0–100; shift to -1/+1 via (rsi - 50) / 50
-rsi_raw    = ta.rsi(close, rsi_len)
-rsi_smooth_val = ta.ema(rsi_raw, rsi_smooth)
-rsi_norm   = (rsi_smooth_val - 50.0) / 50.0   // range: -1 to +1
+grp_bts = "BACKTEST SETTINGS"
+initial_capital = input.float(1000,  "Initial Capital", minval=1, group=grp_bts)
+entry_pct       = input.float(30,    "Entry % of Capital", minval=1, maxval=100, group=grp_bts)
+exit_pct        = input.float(30,    "Exit % of Position", minval=1, maxval=100, group=grp_bts)
 
 // ─────────────────────────────────────────────
-// Z-SCORE COMPONENT  →  clamped to [-1, 1]
+// ZONE LEVELS  (from Style tab: ±0.5, ±0.25)
 // ─────────────────────────────────────────────
-// Measures how many std-devs price is from its mean — mean-reversion core concept
-basis      = ta.sma(close, zscore_len)
-dev        = ta.stdev(close, zscore_len)
-zscore_raw = dev != 0 ? (close - basis) / dev : 0.0
-// Clamp: z-scores beyond ±3 are extreme; scale so ±2 maps to ±1
-zscore_norm = math.max(-1.0, math.min(1.0, zscore_raw / 2.0))
+ob_hi   =  0.50   // red zone top trigger / dot threshold
+ob_lo   =  0.25   // inner warning level
+os_lo   = -0.50   // green zone bottom trigger / dot threshold
+os_hi   = -0.25   // inner warning level
+
+// Bias adjustment: shift thresholds slightly based on trading style
+bias_shift = trading_style == "bullish" ? -0.10 : trading_style == "bearish" ? 0.10 : 0.0
+ob_trigger  = ob_hi + bias_shift
+os_trigger  = os_lo + bias_shift
 
 // ─────────────────────────────────────────────
-// COMPOSITE OSCILLATOR
+// CORE OSCILLATOR  —  Z-Score (unbounded)
 // ─────────────────────────────────────────────
-// Blend RSI + Z-Score; then smooth final output
-composite_raw = (rsi_norm * (1 - zscore_weight)) + (zscore_norm * zscore_weight)
-oscillator    = ta.ema(composite_raw, smooth_len)
-// Hard clamp to [-1, 1]
-oscillator    := math.max(-1.0, math.min(1.0, oscillator))
+// "Noise Suppression" drives the lookback for both basis and std-dev.
+// An EMA-smoothed Z-score produces the characteristic spike-and-decay shape.
+basis       = ta.ema(close, noise_suppress)
+dev         = ta.stdev(close, noise_suppress)
+zscore      = dev != 0.0 ? (close - basis) / dev : 0.0
+
+// Secondary smoothing pass (light, keeps responsiveness)
+oscillator  = ta.ema(zscore, math.max(1, noise_suppress / 5))
 
 // ─────────────────────────────────────────────
 // ZONE STATES
 // ─────────────────────────────────────────────
-is_ob = oscillator >= ob_level
-is_os = oscillator <= os_level
-is_neutral = not is_ob and not is_os
+is_ob       = oscillator >= ob_trigger
+is_os       = oscillator <= os_trigger
+is_warn_ob  = oscillator >= ob_lo  and not is_ob
+is_warn_os  = oscillator <= os_hi  and not is_os
 
 // ─────────────────────────────────────────────
-// COLORS
+// VISUALS
 // ─────────────────────────────────────────────
-line_color  = is_ob ? color.red : is_os ? color.green : color.new(color.blue, 0)
-dot_color   = is_ob ? color.red : is_os ? color.lime  : na
+line_col    = is_ob      ? color.red   :
+              is_os      ? color.lime  :
+              is_warn_ob ? color.orange :
+              is_warn_os ? color.yellow :
+              color.new(#5b9cf6, 0)  // same blue as IA
+
+// Reference lines (fixed — match Style tab levels)
+h_ob_hi  = hline(ob_hi,  "OB 0.50",  color=color.new(color.red,   55), linestyle=hline.style_dashed)
+h_ob_lo  = hline(ob_lo,  "OB 0.25",  color=color.new(color.red,   75), linestyle=hline.style_dotted)
+h_zero   = hline(0.0,    "Zero",     color=color.new(color.gray,  50), linestyle=hline.style_solid)
+h_os_hi  = hline(os_hi,  "OS -0.25", color=color.new(color.green, 75), linestyle=hline.style_dotted)
+h_os_lo  = hline(os_lo,  "OS -0.50", color=color.new(color.green, 55), linestyle=hline.style_dashed)
+
+fill(h_ob_hi, h_ob_lo, color=color.new(color.red,   88), title="Overbought Zone")
+fill(h_os_lo, h_os_hi, color=color.new(color.green, 88), title="Oversold Zone")
+
+// Main line
+plot(oscillator, title="Mean Reversion", color=line_col, linewidth=1)
+
+// Dots at zone entries (triangles point toward zero = exit direction)
+plotshape(is_ob ? oscillator : na, title="OB Dot",
+          style=shape.triangledown, location=location.absolute,
+          color=color.red,  size=size.tiny)
+plotshape(is_os ? oscillator : na, title="OS Dot",
+          style=shape.triangleup,   location=location.absolute,
+          color=color.lime, size=size.tiny)
 
 // ─────────────────────────────────────────────
-// PLOTS
+// BUILT-IN BACKTEST ENGINE  (LIFO, % capital)
 // ─────────────────────────────────────────────
-// Shaded zones
-ob_top    = hline(1.0,    "Max",             color=color.new(color.red,   100), linestyle=hline.style_solid)
-ob_line   = hline(ob_level, "Overbought",    color=color.new(color.red,   60),  linestyle=hline.style_dashed, linewidth=1)
-zero_line = hline(0.0,    "Zero",            color=color.new(color.gray,  50),  linestyle=hline.style_solid)
-os_line   = hline(os_level, "Oversold",      color=color.new(color.green, 60),  linestyle=hline.style_dashed, linewidth=1)
-os_bot    = hline(-1.0,   "Min",             color=color.new(color.green, 100), linestyle=hline.style_solid)
+var float  equity        = initial_capital
+var float  position_size = 0.0
+var int    buys          = 0
+var int    sells         = 0
+var float  total_profit  = 0.0
+var int    wins          = 0
+var int    trades_closed = 0
+var float  avg_entry     = 0.0
 
-fill(ob_line, ob_top, color=color.new(color.red,   88), title="Overbought Zone")
-fill(os_line, os_bot, color=color.new(color.green, 88), title="Oversold Zone")
+in_window = time >= bt_start and time <= bt_end
 
-// Main oscillator line
-plot(oscillator, title="Mean Reversion", color=line_color, linewidth=2)
+// Buy signal: oscillator crosses up through oversold threshold
+buy_signal  = ta.crossover(oscillator,  os_trigger) and in_window
+// Sell signal: oscillator crosses down through overbought threshold
+sell_signal = ta.crossunder(oscillator, ob_trigger) and in_window
 
-// Dots at extremes (mimics the red/green dot signals in IA version)
-plotshape(is_ob ? oscillator : na,  title="Overbought Dot", style=shape.circle,
-          location=location.absolute, color=color.red,  size=size.tiny)
-plotshape(is_os ? oscillator : na,  title="Oversold Dot",   style=shape.circle,
-          location=location.absolute, color=color.lime, size=size.tiny)
+if buy_signal and show_backtest
+    trade_value   = equity * (entry_pct / 100.0)
+    units         = trade_value / close
+    // LIFO: new units added at current price, blend with existing
+    total_units   = position_size + units
+    avg_entry    := total_units > 0 ? (avg_entry * position_size + close * units) / total_units : close
+    position_size := total_units
+    buys          += 1
+
+if sell_signal and position_size > 0.0 and show_backtest
+    exit_units    = position_size * (exit_pct / 100.0)
+    pnl           = exit_units * (close - avg_entry)
+    equity       += pnl
+    total_profit += pnl
+    position_size -= exit_units
+    sells         += 1
+    trades_closed += 1
+    if pnl > 0
+        wins += 1
+
+// Unrealised equity for open position
+open_val   = position_size * close
+total_val  = equity + open_val - (position_size * avg_entry)
+roi_pct    = (total_profit / initial_capital) * 100
+win_rate   = trades_closed > 0 ? (wins / trades_closed) * 100 : 0.0
+
+// ─────────────────────────────────────────────
+// BACKTEST TABLE  (bottom-left, horizontal)
+// ─────────────────────────────────────────────
+var table bt_table = table.new(position.bottom_left, 7, 2,
+     border_width=1, border_color=color.new(color.gray, 70),
+     bgcolor=color.new(#1a1a2e, 10))
+
+header_bg  = color.new(#2d2d44, 20)
+value_bg   = color.new(#1a1a2e, 20)
+hdr_col    = color.new(color.gray, 20)
+val_col    = color.white
+
+if barstate.islast and show_backtest
+    // Headers
+    table.cell(bt_table, 0, 0, "Mean-BT",  text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 1, 0, "Profit",   text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 2, 0, "ROI",      text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 3, 0, "Win%",     text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 4, 0, "Buys",     text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 5, 0, "Sells",    text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    table.cell(bt_table, 6, 0, "Capital",  text_color=hdr_col, bgcolor=header_bg, text_size=size.small)
+    // Values
+    profit_col = total_profit >= 0 ? color.new(color.lime, 0) : color.new(color.red, 0)
+    table.cell(bt_table, 0, 1, str.tostring(math.round(initial_capital)),           text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 1, 1, str.tostring(math.round(total_profit)),              text_color=profit_col, bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 2, 1, str.tostring(math.round(roi_pct, 2)) + "%",          text_color=profit_col, bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 3, 1, str.tostring(math.round(win_rate, 2)) + "%",         text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 4, 1, str.tostring(buys),                                  text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 5, 1, str.tostring(sells),                                 text_color=val_col,    bgcolor=value_bg, text_size=size.small)
+    table.cell(bt_table, 6, 1, str.tostring(math.round(equity)),                    text_color=val_col,    bgcolor=value_bg, text_size=size.small)
 
 // ─────────────────────────────────────────────
 // ALERTS
 // ─────────────────────────────────────────────
-alertcondition(ta.crossover(oscillator,  os_level), "Crossed Up from Oversold",   "Mean-Reversion: potential long signal")
-alertcondition(ta.crossunder(oscillator, ob_level), "Crossed Down from Overbought","Mean-Reversion: potential short/exit signal")
+alertcondition(buy_signal,  "Mean-Rev: Buy Signal",  "IA-MeanRev: Oversold — potential long entry")
+alertcondition(sell_signal, "Mean-Rev: Sell Signal", "IA-MeanRev: Overbought — potential exit/short")
