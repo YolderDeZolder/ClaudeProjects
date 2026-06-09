@@ -51,22 +51,18 @@ os_trigger = os_lo + bias_shift
 //   fisher_base (LINE A)  — base lookback for high/low range. Adjust if
 //                           spike HEIGHT is wrong but wave SPEED is right.
 
-fisher_base = 10                          // LINE A — raw Fisher lookback (short intentional)
-
-hi        = ta.highest(high,  fisher_base)
-lo        = ta.lowest(low,    fisher_base)
+// Fisher lookback = noise_suppress — MUST scale with timeframe.
+// Fixed 10-bar base caused wrong direction on 4h+ (SOL 4h: IA -0.37 vs our +0.04).
+// noise_suppress=30 means: 1h=30h context, 4h=5days, 8h=10days, 1D=1month.
+// No 0.5 coefficient — confirmed from WTI/TSLA data (2x amplitude match).
+// Light EMA(3) only — heavy EMA(30) caused excess lag and wrong directions.
+hi        = ta.highest(high,  noise_suppress)
+lo        = ta.lowest(low,    noise_suppress)
 hl_range  = hi - lo
 raw_val   = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
 clamped   = math.max(-0.999, math.min(0.999, raw_val))
-// IA version omits the 0.5 coefficient — confirmed by data points:
-// WTI 4h: our 0.415 × 2 = 0.830 ≈ IA 0.808 (97% match)
-// TSLA 4h: our 0.351 × 2 = 0.701 ≈ IA 0.833
-// SOL 5m:  our 0.15  × 2 = 0.30  ≈ IA 0.37
-fisher    = math.log((1.0 + clamped) / (1.0 - clamped))  // no 0.5 factor
-
-// Primary heavy smoothing — this is the core of "Noise Suppression"
-smoothed   = ta.ema(fisher, noise_suppress)
-oscillator = ta.ema(smoothed, 3)          // light cleanup
+fisher    = math.log((1.0 + clamped) / (1.0 - clamped))
+oscillator = ta.ema(fisher, 3)
 
 // ─────────────────────────────────────────────
 // SIGNAL DETECTION — peak/trough only (one dot per cycle)
