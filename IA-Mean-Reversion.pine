@@ -1,0 +1,93 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0
+// © Reverse-engineered approximation of IA-Mean-Reversion by InvestAnswers
+// Pine Script v5
+
+//@version=5
+indicator(title="IA-Mean-Reversion [RE]", shorttitle="IA-MeanRev [RE]", overlay=false, max_bars_back=500)
+
+// ─────────────────────────────────────────────
+// INPUTS
+// ─────────────────────────────────────────────
+grp_rsi = "RSI Settings"
+rsi_len       = input.int(14,  "RSI Length",        minval=2, group=grp_rsi)
+rsi_smooth    = input.int(3,   "RSI Smooth",        minval=1, group=grp_rsi)
+
+grp_z = "Z-Score Settings"
+zscore_len    = input.int(50,  "Z-Score Length",    minval=5, group=grp_z)
+zscore_weight = input.float(0.5, "Z-Score Weight",  minval=0.0, maxval=1.0, step=0.05, group=grp_z,
+                 tooltip="0 = pure RSI, 1 = pure Z-Score, 0.5 = equal blend")
+
+grp_zones = "Zone Thresholds"
+ob_level      = input.float(0.5,  "Overbought Level",  minval=0.1, maxval=0.99, step=0.05, group=grp_zones)
+os_level      = input.float(-0.5, "Oversold Level",    minval=-0.99, maxval=-0.1, step=0.05, group=grp_zones)
+
+grp_smooth = "Smoothing"
+smooth_len    = input.int(3, "Output Smoothing",    minval=1, maxval=20, group=grp_smooth)
+
+// ─────────────────────────────────────────────
+// RSI COMPONENT  →  normalized to [-1, 1]
+// ─────────────────────────────────────────────
+// Standard RSI runs 0–100; shift to -1/+1 via (rsi - 50) / 50
+rsi_raw    = ta.rsi(close, rsi_len)
+rsi_smooth_val = ta.ema(rsi_raw, rsi_smooth)
+rsi_norm   = (rsi_smooth_val - 50.0) / 50.0   // range: -1 to +1
+
+// ─────────────────────────────────────────────
+// Z-SCORE COMPONENT  →  clamped to [-1, 1]
+// ─────────────────────────────────────────────
+// Measures how many std-devs price is from its mean — mean-reversion core concept
+basis      = ta.sma(close, zscore_len)
+dev        = ta.stdev(close, zscore_len)
+zscore_raw = dev != 0 ? (close - basis) / dev : 0.0
+// Clamp: z-scores beyond ±3 are extreme; scale so ±2 maps to ±1
+zscore_norm = math.max(-1.0, math.min(1.0, zscore_raw / 2.0))
+
+// ─────────────────────────────────────────────
+// COMPOSITE OSCILLATOR
+// ─────────────────────────────────────────────
+// Blend RSI + Z-Score; then smooth final output
+composite_raw = (rsi_norm * (1 - zscore_weight)) + (zscore_norm * zscore_weight)
+oscillator    = ta.ema(composite_raw, smooth_len)
+// Hard clamp to [-1, 1]
+oscillator    := math.max(-1.0, math.min(1.0, oscillator))
+
+// ─────────────────────────────────────────────
+// ZONE STATES
+// ─────────────────────────────────────────────
+is_ob = oscillator >= ob_level
+is_os = oscillator <= os_level
+is_neutral = not is_ob and not is_os
+
+// ─────────────────────────────────────────────
+// COLORS
+// ─────────────────────────────────────────────
+line_color  = is_ob ? color.red : is_os ? color.green : color.new(color.blue, 0)
+dot_color   = is_ob ? color.red : is_os ? color.lime  : na
+
+// ─────────────────────────────────────────────
+// PLOTS
+// ─────────────────────────────────────────────
+// Shaded zones
+ob_top    = hline(1.0,    "Max",             color=color.new(color.red,   100), linestyle=hline.style_solid)
+ob_line   = hline(ob_level, "Overbought",    color=color.new(color.red,   60),  linestyle=hline.style_dashed, linewidth=1)
+zero_line = hline(0.0,    "Zero",            color=color.new(color.gray,  50),  linestyle=hline.style_solid)
+os_line   = hline(os_level, "Oversold",      color=color.new(color.green, 60),  linestyle=hline.style_dashed, linewidth=1)
+os_bot    = hline(-1.0,   "Min",             color=color.new(color.green, 100), linestyle=hline.style_solid)
+
+fill(ob_line, ob_top, color=color.new(color.red,   88), title="Overbought Zone")
+fill(os_line, os_bot, color=color.new(color.green, 88), title="Oversold Zone")
+
+// Main oscillator line
+plot(oscillator, title="Mean Reversion", color=line_color, linewidth=2)
+
+// Dots at extremes (mimics the red/green dot signals in IA version)
+plotshape(is_ob ? oscillator : na,  title="Overbought Dot", style=shape.circle,
+          location=location.absolute, color=color.red,  size=size.tiny)
+plotshape(is_os ? oscillator : na,  title="Oversold Dot",   style=shape.circle,
+          location=location.absolute, color=color.lime, size=size.tiny)
+
+// ─────────────────────────────────────────────
+// ALERTS
+// ─────────────────────────────────────────────
+alertcondition(ta.crossover(oscillator,  os_level), "Crossed Up from Oversold",   "Mean-Reversion: potential long signal")
+alertcondition(ta.crossunder(oscillator, ob_level), "Crossed Down from Overbought","Mean-Reversion: potential short/exit signal")
