@@ -36,33 +36,33 @@ ob_trigger = ob_hi + bias_shift
 os_trigger = os_lo + bias_shift
 
 // ─────────────────────────────────────────────
-// CORE OSCILLATOR  —  Fisher Transform
+// CORE OSCILLATOR  —  Fisher Transform + EMA smoothing
 // ─────────────────────────────────────────────
-// Fisher Transform converts a normalized price position into an unbounded
-// Gaussian oscillator. It produces sharp asymmetric spikes at extremes
-// (fast up, slow decay) and clean cycles — closely matching IA's visual.
+// Architecture (revised after multi-chart analysis):
+//   1. Fisher Transform over a fixed base period captures price extremes
+//   2. EMA(noise_suppress) is the PRIMARY smoothing — this is what "Noise
+//      Suppression: 30" likely means: apply a 30-bar EMA to the raw Fisher.
+//      This produces the slow, broad, rounded waves seen in IA across ALL
+//      timeframes (including 1m SOL where cycles span ~45-60 minutes).
+//   3. One light EMA(3) cleanup pass removes single-bar jitter.
 //
-// TUNING GUIDE:
-//   noise_suppress (input) — lookback for high/low range.
-//                            LOWER = more reactive, spikes more often.
-//                            HIGHER = fewer, bigger cycles. Try 20–50.
-//   smooth (LINE B)        — EMA passes after Fisher. 1=raw, 5=smooth.
+// TUNING:
+//   noise_suppress input  — primary control. Higher = slower, fewer signals.
+//   fisher_base (LINE A)  — base lookback for high/low range. Adjust if
+//                           spike HEIGHT is wrong but wave SPEED is right.
 
-fisher_len = noise_suppress           // LINE A — drives cycle frequency
+fisher_base = 10                          // LINE A — raw Fisher lookback (short intentional)
 
-// Step 1: normalize close into [-1, 1] using highest/lowest over the period
-hi        = ta.highest(high,  fisher_len)
-lo        = ta.lowest(low,    fisher_len)
+hi        = ta.highest(high,  fisher_base)
+lo        = ta.lowest(low,    fisher_base)
 hl_range  = hi - lo
 raw_val   = hl_range != 0.0 ? 2.0 * ((close - lo) / hl_range) - 1.0 : 0.0
-
-// Step 2: clamp to prevent log(0) blowup, then apply Fisher formula
 clamped   = math.max(-0.999, math.min(0.999, raw_val))
 fisher    = 0.5 * math.log((1.0 + clamped) / (1.0 - clamped))
 
-// Step 3: light smoothing to remove single-bar noise
-smooth    = 3                         // LINE B — EMA smoothing (1=raw, 5=smooth)
-oscillator = ta.ema(fisher, smooth)
+// Primary heavy smoothing — this is the core of "Noise Suppression"
+smoothed   = ta.ema(fisher, noise_suppress)
+oscillator = ta.ema(smoothed, 3)          // light cleanup
 
 // ─────────────────────────────────────────────
 // SIGNAL DETECTION — peak/trough only (one dot per cycle)
